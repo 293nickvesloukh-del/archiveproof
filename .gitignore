@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+*.sqlite
+*.sqlite-journal
+*.sqlite-wal
+*.sqlite-shm
+.venv/
+build/
+dist/
+*.egg-info/
+demo-output/
+.env
