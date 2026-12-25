@@ -42,7 +42,31 @@ def hashes(stream, limit=None, cancel=lambda: False):
 
 
 def fingerprint(st):
-    return ":".join(str(x) for x in (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
+    """Compare snapshots from the same stat API; include descriptor change time."""
+    return ":".join(str(x) for x in (st.st_dev, st.st_ino, st.st_mode, st.st_size,
+                                     st.st_mtime_ns, st.st_ctime_ns))
+
+
+def check_open_identity(path_stat, fd_stat, *, windows=None):
+    """Check that the opened file is the same object observed at the path.
+
+    Windows Python 3.12+ exposes birth time separately. Path stat can still
+    report creation time in st_ctime_ns while fstat reports change time
+    (CPython #157671). Compare equivalent fields across APIs, then compare
+    complete snapshots within each API before/after reading.
+    """
+    if windows is None:
+        windows = os.name == "nt"
+    fields = ["st_dev", "st_ino", "st_mode", "st_size", "st_mtime_ns"]
+    if windows and hasattr(path_stat, "st_birthtime_ns") and hasattr(fd_stat, "st_birthtime_ns"):
+        fields.append("st_birthtime_ns")
+    else:
+        fields.append("st_ctime_ns")
+    different = [name for name in fields if getattr(path_stat, name) != getattr(fd_stat, name)]
+    if not stat.S_ISREG(fd_stat.st_mode):
+        different.append("file type")
+    if different:
+        raise ValueError("File changed before reading (stat fields: " + ", ".join(different) + ")")
 
 
 @dataclass
@@ -111,20 +135,27 @@ def scan_paths(paths, cache=None, progress: Progress = lambda _: None, cancel=la
             if not stat.S_ISREG(before.st_mode):
                 raise ValueError("Not a regular file (links are not followed)")
             e.size = before.st_size
-            f = fingerprint(before)
+            path_before = fingerprint(before)
             k = str(p)
-            value = cache.get(k, f)
-            if value is None:
-                # O_NOFOLLOW prevents a symlink substitution on platforms with the flag.
-                with os.fdopen(os.open(p, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)), "rb") as stream:
-                    if fingerprint(os.fstat(stream.fileno())) != f:
-                        raise ValueError("File changed before reading")
+            # O_NOFOLLOW prevents a symlink substitution on platforms with the flag.
+            # Always check the opened descriptor, even when reusing cached bytes.
+            with os.fdopen(os.open(p, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)), "rb") as stream:
+                opened = os.fstat(stream.fileno())
+                check_open_identity(before, opened)
+                fd_before = fingerprint(opened)
+                f = "fd-v2:" + fd_before
+                value = cache.get(k, f)
+                fresh = value is None
+                if fresh:
                     value = hashes(stream, e.size, cancel)
-                    if fingerprint(os.fstat(stream.fileno())) != f:
-                        raise ValueError("File changed while reading")
+                if fingerprint(os.fstat(stream.fileno())) != fd_before:
+                    raise ValueError("File changed while reading")
+                after = p.lstat()
+                if fingerprint(after) != path_before:
+                    raise ValueError("File changed during scan")
+                check_open_identity(after, opened)
+            if fresh:
                 cache.put(k, f, value)
-            if fingerprint(p.lstat()) != f:
-                raise ValueError("File changed during scan")
             e.sha256, e.sha1, _ = value
         except InterruptedError:
             raise

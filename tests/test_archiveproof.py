@@ -3,6 +3,8 @@ import csv
 import hashlib
 import json
 import os
+import stat
+from types import SimpleNamespace
 import subprocess
 import sys
 import tempfile
@@ -15,7 +17,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from archiveproof.app import audit
-from archiveproof.core import Cache, Entry, Scan, check_cache_location, hashes, local_compare, scan_paths
+from archiveproof.core import Cache, Entry, Scan, check_cache_location, check_open_identity, hashes, local_compare, scan_paths
 from archiveproof.immich import Immich, compare, normalize_sha1
 from archiveproof.reporting import html_report, safe_csv
 
@@ -59,7 +61,7 @@ class Files(unittest.TestCase):
                 f.writestr(f"Takeout/Google Photos/album{i}/photo.jpg", DATA)
         (self.dst / "renamed.jpg").write_bytes(DATA)
         result,_ = audit(zips,self.root/"result",destination=self.dst)
-        self.assertEqual(result["counts"], {"verified":2})
+        self.assertEqual(result["counts"], {"verified":2}, result)
         self.assertEqual(result["duplicate_source_entries"], 1)
         self.assertEqual(result["verified_unique_content"], 1)
         self.assertEqual(list(self.root.glob("Takeout")), [])
@@ -69,7 +71,7 @@ class Files(unittest.TestCase):
         (self.src / "video.unknown").write_bytes(b"unknown")
         (self.dst / "photo.jpg").write_bytes(b"changed")
         r,_ = audit([self.src], self.root/"r",destination=self.dst)
-        self.assertEqual(r["counts"], {"different": 1, "not_found": 1})
+        self.assertEqual(r["counts"], {"different": 1, "not_found": 1}, r)
         self.assertEqual(next(x for x in r["rows"] if x["name"]=="video.unknown")["category"],"other")
 
     def test_metadata_in_local_comparison(self):
@@ -114,6 +116,68 @@ class Files(unittest.TestCase):
         s=scan_paths([z])
         self.assertEqual(len(s.entries),2)
         self.assertNotEqual(s.entries[0].sha256,s.entries[1].sha256)
+
+    def test_windows_stat_ctime_uses_compatible_fields(self):
+        path = SimpleNamespace(st_dev=1, st_ino=2, st_mode=stat.S_IFREG | 0o666,
+                               st_size=15, st_mtime_ns=20, st_ctime_ns=10, st_birthtime_ns=10)
+        fd = SimpleNamespace(**vars(path))
+        fd.st_ctime_ns = 21
+        check_open_identity(path, fd, windows=True)
+        with self.assertRaisesRegex(ValueError, "st_ctime_ns"):
+            check_open_identity(path, fd, windows=False)
+        for field in ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_birthtime_ns", "st_mode"):
+            changed = SimpleNamespace(**vars(fd))
+            setattr(changed, field, getattr(changed, field) + 1)
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, field):
+                check_open_identity(path, changed, windows=True)
+
+    @unittest.skipUnless(os.name == "nt", "Windows stat diagnostic")
+    def test_windows_rewritten_file(self):
+        import time
+        p = self.src / "rewritten.jpg"
+        p.write_bytes(b"before")
+        time.sleep(0.1)
+        p.write_bytes(DATA)
+        before = p.lstat()
+        with p.open("rb") as stream:
+            opened = os.fstat(stream.fileno())
+            fields = ("st_dev", "st_ino", "st_mode", "st_size", "st_mtime_ns",
+                      "st_ctime_ns", "st_birthtime_ns")
+            print("Windows path/fd stat differences:",
+                  [name for name in fields
+                   if getattr(before, name, None) != getattr(opened, name, None)])
+            check_open_identity(before, opened)
+        result = scan_paths([self.src]).entries[0]
+        self.assertEqual(result.sha256, SHA256, result.error)
+
+    def test_descriptor_change_fails_closed_even_when_cached(self):
+        p = self.src / "a.jpg"
+        p.write_bytes(DATA)
+        c = Cache(self.root / "cache.sqlite")
+        try:
+            self.assertEqual(scan_paths([self.src], c).entries[0].sha256, SHA256)
+            real_fstat = os.fstat
+            calls = 0
+
+            def changed_after(fd):
+                nonlocal calls
+                s = real_fstat(fd)
+                calls += 1
+                if calls > 1:
+                    fields = {k: getattr(s, k) for k in (
+                        "st_dev", "st_ino", "st_mode", "st_size", "st_mtime_ns", "st_ctime_ns")}
+                    if hasattr(s, "st_birthtime_ns"):
+                        fields["st_birthtime_ns"] = s.st_birthtime_ns
+                    fields["st_ctime_ns"] += 1
+                    return SimpleNamespace(**fields)
+                return s
+
+            with patch("archiveproof.core.os.fstat", side_effect=changed_after):
+                e = scan_paths([self.src], c).entries[0]
+                self.assertIn("changed while reading", e.error)
+                self.assertFalse(e.sha256)
+        finally:
+            c.close()
 
     def test_cache_invalidates_changed_file(self):
         p=self.src/"a.jpg"
